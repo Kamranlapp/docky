@@ -137,10 +137,7 @@ final class WindowRegistry: ObservableObject {
     /// `isCapturable`, so windows the switcher / preview pipeline can't
     /// usefully represent never leak through.
     var visible: [AppWindow] {
-        windows.filter { window in
-            guard !window.isMinimized else { return false }
-            return isCapturable(window)
-        }
+        switchable(includeMinimized: false)
     }
 
     /// Same as `visible` but optionally folds minimized windows back in
@@ -150,11 +147,13 @@ final class WindowRegistry: ObservableObject {
     /// which would otherwise filter them out) and are kept whenever
     /// they have a `cgWindowID` to identify them.
     func switchable(includeMinimized: Bool) -> [AppWindow] {
-        windows.filter { window in
+        // One WindowServer round trip for the whole list, not one per window.
+        let cgFrames = cgWindowFrames()
+        return windows.filter { window in
             if window.isMinimized {
                 return includeMinimized && window.cgWindowID != nil
             }
-            return isCapturable(window)
+            return isCapturable(window, cgFrame: window.cgWindowID.flatMap { cgFrames[$0] })
         }
     }
 
@@ -166,15 +165,16 @@ final class WindowRegistry: ObservableObject {
     /// per-tile hover previews legitimately want minimized windows so
     /// long as they're real windows.
     func isCapturable(_ window: AppWindow) -> Bool {
+        isCapturable(window, cgFrame: window.cgWindowID.flatMap(cgWindowFrame(forID:)))
+    }
+
+    private func isCapturable(_ window: AppWindow, cgFrame: CGRect?) -> Bool {
         if let size = window.frame?.size,
            size.width < minimumTrackedWindowSize.width
             || size.height < minimumTrackedWindowSize.height {
             return false
         }
-        guard let cgWindowID = window.cgWindowID,
-              let cgFrame = cgWindowFrame(forID: cgWindowID) else {
-            return false
-        }
+        guard let cgFrame else { return false }
         return cgFrame.width >= minimumTrackedWindowSize.width
             && cgFrame.height >= minimumTrackedWindowSize.height
     }
@@ -186,8 +186,24 @@ final class WindowRegistry: ObservableObject {
             [.optionIncludingWindow],
             cgWindowID
         ) as? [[String: Any]] ?? []
-        guard let entry = descriptions.first,
-              let boundsDict = entry[kCGWindowBounds as String] as? [String: Any] else {
+        return descriptions.first.flatMap(Self.bounds(ofDescription:))
+    }
+
+    /// OS-reported bounds of every window the WindowServer knows, on screen
+    /// or not, keyed by CGWindowID.
+    private func cgWindowFrames() -> [CGWindowID: CGRect] {
+        let descriptions = CGWindowListCopyWindowInfo([], kCGNullWindowID) as? [[String: Any]] ?? []
+        var frames: [CGWindowID: CGRect] = [:]
+        for description in descriptions {
+            guard let id = description[kCGWindowNumber as String] as? CGWindowID,
+                  let bounds = Self.bounds(ofDescription: description) else { continue }
+            frames[id] = bounds
+        }
+        return frames
+    }
+
+    private static func bounds(ofDescription description: [String: Any]) -> CGRect? {
+        guard let boundsDict = description[kCGWindowBounds as String] as? [String: Any] else {
             return nil
         }
         return CGRect(

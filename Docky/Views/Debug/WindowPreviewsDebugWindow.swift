@@ -51,8 +51,11 @@ private struct WindowPreviewsDebugView: View {
     @ObservedObject private var registry = WindowRegistry.shared
     @ObservedObject private var workspace = WorkspaceService.shared
     @State private var search = ""
+    /// Bumped on every capture; the preview cache itself is not published.
+    @State private var captureCount = 0
 
     var body: some View {
+        let _ = captureCount
         VStack(spacing: 0) {
             header
             Divider()
@@ -73,6 +76,7 @@ private struct WindowPreviewsDebugView: View {
             }
         }
         .frame(minWidth: 600, minHeight: 400)
+        .onReceive(workspace.appWindowPreviewCaptures) { _ in captureCount += 1 }
     }
 
     private var header: some View {
@@ -240,7 +244,7 @@ private struct WindowPreviewsDebugView: View {
         }
     }
 
-    /// Walks the same gates `WorkspaceService.refreshAppWindowPreviews`
+    /// Walks the same gates `WorkspaceService.requestAppWindowPreviews`
     /// (and the minimized path) does and reports the first one that
     /// blocked a capture for this specific window — so the debug
     /// row tells you *why* the thumbnail is missing instead of just
@@ -257,7 +261,7 @@ private struct WindowPreviewsDebugView: View {
             return "Minimized — not yet captured"
         }
         // Window must be in the visible filter (non-minimized AND
-        // large enough) to enter `refreshAppWindowPreviews`.
+        // large enough) to be passed to `requestAppWindowPreviews`.
         if let frame = window.frame {
             let minimumTrackedSide: CGFloat = 100 // mirrors WindowRegistry
             if frame.width < minimumTrackedSide || frame.height < minimumTrackedSide {
@@ -267,7 +271,7 @@ private struct WindowPreviewsDebugView: View {
         if !WindowRegistry.shared.visible.contains(where: { $0.id == window.id }) {
             return "Not in `visible` snapshot (filtered out)"
         }
-        return "Capture pending or skipped (refresh hasn't completed yet)"
+        return "Not captured yet — previews are taken when the switcher or hover preview opens"
     }
 
     private func thumbnailImage(for window: AppWindow) -> NSImage? {

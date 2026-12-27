@@ -33,6 +33,11 @@ struct RunningApp: Hashable, Identifiable {
     var id: String { bundleIdentifier }
 }
 
+struct AppWindowPreviewCapture {
+    let windowIdentifier: String
+    let image: NSImage
+}
+
 final class WorkspaceService: ObservableObject {
     static let shared = WorkspaceService()
 
@@ -41,7 +46,15 @@ final class WorkspaceService: ObservableObject {
     @Published private(set) var runningApps: [RunningApp] = []
     @Published private(set) var minimizedWindows: [AppWindow] = []
     @Published private(set) var minimizedWindowPreviews: [String: NSImage] = [:]
-    @Published private(set) var appWindowPreviews: [String: NSImage] = [:]
+    /// Cached app-window thumbnails. Not `@Published`: every dock tile observes
+    /// this service, so publishing here would re-render the whole dock for each
+    /// capture. Surfaces that show thumbnails listen to `appWindowPreviewCaptures`.
+    private(set) var appWindowPreviews: [String: NSImage] = [:]
+    /// Sends each app-window thumbnail as soon as it is captured.
+    let appWindowPreviewCaptures = PassthroughSubject<AppWindowPreviewCapture, Never>()
+    /// Apps that currently have at least one tracked window. Lets tiles know
+    /// whether an app is idle without observing every window change.
+    @Published private(set) var bundleIdentifiersWithWindows: Set<String> = []
     /// Bundle identifier of the app that currently owns the system
     /// activation (foreground), or `nil` when nothing is frontmost
     /// (rare, typically transient during space switches).
@@ -54,7 +67,8 @@ final class WorkspaceService: ObservableObject {
     private var observers: [NSObjectProtocol] = []
     private var cancellables: Set<AnyCancellable> = []
     private var attemptedMinimizedWindowPreviewIDs: Set<String> = []
-    private var attemptedAppWindowPreviewIDs: Set<String> = []
+    /// Windows whose thumbnail is being captured right now.
+    private var pendingAppWindowPreviewIDs: Set<String> = []
     private var liveFocusPreviewSession: LiveWindowPreviewSession?
 
     /// A minimized-window capture can miss on its first try — the genie
@@ -71,11 +85,13 @@ final class WorkspaceService: ObservableObject {
     /// back to the switcher.
     private let postFocusPreviewCaptureDelay: Duration = .milliseconds(250)
 
-    /// Backstop refresh interval for app-window thumbnails. Title-change
-    /// invalidation handles the common case (browsers, IDEs); this catches
-    /// content-only changes (editor scroll, in-page navigation) where the
-    /// title stays put but the cached thumb no longer represents the window.
-    private let appWindowPreviewTTL: TimeInterval = 120
+    /// How long a thumbnail is reused before a surface that shows it asks for
+    /// a new one. Captures only run on request, so this just keeps quick
+    /// reopenings of the switcher or the hover preview from repeating them.
+    private let appWindowPreviewTTL: TimeInterval = 5
+    /// Shortest time between two passes over the running apps and windows
+    /// while window events stream in, e.g. during a window drag.
+    private let registryRefreshInterval: DispatchQueue.SchedulerTimeType.Stride = .milliseconds(100)
     private struct PreviewMetadata {
         let capturedAt: Date
         let capturedTitle: String
@@ -106,6 +122,10 @@ final class WorkspaceService: ObservableObject {
 
     func isHidden(bundleIdentifier: String) -> Bool {
         runningByBundleID[bundleIdentifier]?.isHidden == true
+    }
+
+    func hasOpenWindows(bundleIdentifier: String) -> Bool {
+        bundleIdentifiersWithWindows.contains(bundleIdentifier)
     }
 
     func minimizedWindowPreview(for window: AppWindow) -> NSImage? {
@@ -237,7 +257,12 @@ final class WorkspaceService: ObservableObject {
     }
 
     func appWindowPreview(for window: AppWindow) -> NSImage? {
-        appWindowPreviews[window.windowIdentifier]
+        let appWindowPreview = appWindowPreviews[window.windowIdentifier]
+        // The minimized thumbnail is taken when the window is minimized, so it
+        // is newer than whatever was last captured on request.
+        return window.isMinimized
+            ? minimizedWindowPreviews[window.windowIdentifier] ?? appWindowPreview
+            : appWindowPreview
     }
 
     func liveFocusPreviewImage(for window: AppWindow) async -> NSImage? {
@@ -318,13 +343,7 @@ final class WorkspaceService: ObservableObject {
             try? await Task.sleep(for: self.postFocusPreviewCaptureDelay)
             guard let preview = await self.captureAppWindowPreview(for: window) else { return }
 
-            var updatedPreviews = self.appWindowPreviews
-            updatedPreviews[window.windowIdentifier] = preview
-            self.appWindowPreviews = updatedPreviews
-            self.appWindowPreviewMetadata[window.windowIdentifier] = PreviewMetadata(
-                capturedAt: Date(),
-                capturedTitle: window.windowTitle
-            )
+            self.storeAppWindowPreview(preview, for: window)
 
             // The window is no longer minimized; drop any stale minimized
             // thumbnail so it doesn't linger once the window is back up.
@@ -714,8 +733,13 @@ final class WorkspaceService: ObservableObject {
     /// or `.accessory` and only become dock-eligible once their first
     /// window appears). The `runningApps` setter is diff-guarded so this
     /// extra pass costs nothing when no app changed eligibility.
+    ///
+    /// Throttled because dragging or resizing a window changes the registry
+    /// many times a second. The `receive(on:)` hop after it matters: `$windows`
+    /// fires before the new value is stored, and `refresh()` reads the registry.
     private func subscribeToRegistry() {
         WindowRegistry.shared.$windows
+            .throttle(for: registryRefreshInterval, scheduler: DispatchQueue.main, latest: true)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.refresh()
@@ -723,44 +747,25 @@ final class WorkspaceService: ObservableObject {
             .store(in: &cancellables)
 
         // Targeted preview invalidations from the registry: resize-aspect
-        // changes and the outgoing window on focus switches. Fires more
-        // often than the per-window TTL but only for the few windows
-        // where the cached image is provably stale.
+        // changes and the outgoing window on focus switches. Only marks the
+        // cached image as stale; nothing is captured until it is needed.
         WindowRegistry.shared.previewInvalidations
             .receive(on: DispatchQueue.main)
             .sink { [weak self] windowIdentifier in
-                self?.invalidateAppWindowPreview(windowIdentifier: windowIdentifier)
+                // The old image stays available until the next request
+                // replaces it.
+                self?.appWindowPreviewMetadata.removeValue(forKey: windowIdentifier)
             }
             .store(in: &cancellables)
     }
 
-    /// Drops the cached app-window preview for a single window so the
-    /// next refresh pass re-captures it. Used by registry-driven
-    /// invalidations (resize, focus-out) which know more than the TTL
-    /// does about when a cached image stopped being representative.
-    private func invalidateAppWindowPreview(windowIdentifier: String) {
-        guard PermissionsService.shared.screenCapture == .granted else {
-            return
-        }
-        var didChange = false
-        if appWindowPreviews.removeValue(forKey: windowIdentifier) != nil {
-            didChange = true
-        }
-        appWindowPreviewMetadata.removeValue(forKey: windowIdentifier)
-        attemptedAppWindowPreviewIDs.remove(windowIdentifier)
-        guard didChange else { return }
-        refreshAppWindowPreviews(for: WindowRegistry.shared.visible)
-    }
-
-    /// Debug-only: clear the "already attempted" set so every visible
-    /// window is re-considered on the next refresh, then run the
-    /// refresh immediately. Useful when the initial post-launch
-    /// capture pass missed windows (e.g. permission was granted
-    /// after refresh fired) and they're stuck without a thumbnail.
+    /// Debug-only: treat every cached thumbnail as stale and capture all
+    /// windows again.
     func forceRefreshWindowPreviews() {
-        attemptedAppWindowPreviewIDs.removeAll()
+        appWindowPreviewMetadata.removeAll()
         attemptedMinimizedWindowPreviewIDs.removeAll()
         refreshWindowDerivedState()
+        requestAppWindowPreviews(for: WindowRegistry.shared.visible)
     }
 
     private func refreshWindowDerivedState() {
@@ -769,14 +774,12 @@ final class WorkspaceService: ObservableObject {
         if nextMinimized != minimizedWindows {
             minimizedWindows = nextMinimized
         }
+        let nextWithWindows = Set(registry.windows.map(\.bundleIdentifier))
+        if nextWithWindows != bundleIdentifiersWithWindows {
+            bundleIdentifiersWithWindows = nextWithWindows
+        }
         refreshMinimizedWindowPreviews(for: nextMinimized)
-        // Source set deliberately includes minimized windows so a
-        // previously-captured preview survives the minimize event.
-        // `refreshAppWindowPreviews` skips capture-attempts for
-        // minimized windows but keeps any existing image around, so the
-        // switcher / hover popover can show a stale-but-useful thumbnail
-        // instead of nothing.
-        refreshAppWindowPreviews(for: registry.switchable(includeMinimized: true))
+        pruneAppWindowPreviews(keeping: registry.windows)
     }
 
     private func refreshMinimizedWindowPreviews(for windows: [AppWindow]) {
@@ -848,108 +851,72 @@ final class WorkspaceService: ObservableObject {
         }
     }
 
-    private func refreshAppWindowPreviews(for windows: [AppWindow]) {
-        // Skip the capture path entirely without screen-recording
-        // permission, saving CPU/GPU and avoiding private-API code
-        // paths that would have nothing to render into.
+    /// Drops thumbnails of windows that are gone, or all of them once the
+    /// screen-recording permission is.
+    private func pruneAppWindowPreviews(keeping windows: [AppWindow]) {
         guard PermissionsService.shared.screenCapture == .granted else {
-            if !appWindowPreviews.isEmpty {
-                appWindowPreviews = [:]
-            }
-            appWindowPreviewMetadata.removeAll()
-            attemptedAppWindowPreviewIDs = []
+            appWindowPreviews = [:]
+            appWindowPreviewMetadata = [:]
             return
         }
 
-        let activeWindowIdentifiers = Set(windows.map(\.windowIdentifier))
-        let windowsByIdentifier = DataIntegrityReporter.makeDictionary(
-            windows.map { ($0.windowIdentifier, $0) },
-            site: "WorkspaceService.refreshAppWindowPreviews.windowsByIdentifier"
-        )
-        var updatedPreviews = appWindowPreviews
-        var didChange = false
-        let now = Date()
-
-        for windowIdentifier in updatedPreviews.keys where !activeWindowIdentifiers.contains(windowIdentifier) {
-            updatedPreviews.removeValue(forKey: windowIdentifier)
-            appWindowPreviewMetadata.removeValue(forKey: windowIdentifier)
-            didChange = true
-        }
-
-        // Evict cached previews whose source window's title changed or
-        // whose age exceeded the TTL — the cached image is no longer
-        // representative. Minimized windows are exempt: we can't
-        // refresh their capture anyway, and a stale thumbnail beats no
-        // thumbnail when showing them in the switcher/preview UI.
-        let staleIdentifiers: [String] = appWindowPreviewMetadata.compactMap { id, metadata in
-            guard let window = windowsByIdentifier[id] else { return nil }
-            if window.isMinimized { return nil }
-            let titleChanged = metadata.capturedTitle != window.windowTitle
-            let expired = now.timeIntervalSince(metadata.capturedAt) > appWindowPreviewTTL
-            return (titleChanged || expired) ? id : nil
-        }
-        for identifier in staleIdentifiers {
-            updatedPreviews.removeValue(forKey: identifier)
-            appWindowPreviewMetadata.removeValue(forKey: identifier)
-            attemptedAppWindowPreviewIDs.remove(identifier)
-            didChange = true
-        }
-
-        attemptedAppWindowPreviewIDs = attemptedAppWindowPreviewIDs.intersection(activeWindowIdentifiers)
-        var windowsToCapture: [AppWindow] = []
-
-        for window in windows {
-            // Don't attempt to capture minimized windows; ScreenCaptureKit
-            // can't render them. Any existing cached preview survives
-            // because the eviction loop above skips minimized entries.
-            guard !window.isMinimized,
-                  updatedPreviews[window.windowIdentifier] == nil,
-                  !attemptedAppWindowPreviewIDs.contains(window.windowIdentifier) else {
-                continue
-            }
-
-            attemptedAppWindowPreviewIDs.insert(window.windowIdentifier)
-            windowsToCapture.append(window)
-        }
-
-        if didChange {
-            appWindowPreviews = updatedPreviews
-        }
-
-        captureAppWindowPreviewsIfNeeded(for: windowsToCapture)
+        let liveIdentifiers = Set(windows.map(\.windowIdentifier))
+        appWindowPreviews = appWindowPreviews.filter { liveIdentifiers.contains($0.key) }
+        appWindowPreviewMetadata = appWindowPreviewMetadata.filter { liveIdentifiers.contains($0.key) }
     }
 
-    private func captureAppWindowPreviewsIfNeeded(for windows: [AppWindow]) {
-        guard !windows.isEmpty else {
-            return
+    /// Captures thumbnails for `windows` that are missing or out of date. Call
+    /// it when a surface showing thumbnails opens: capturing in the background
+    /// on every window change is what used to slow the dock down. Each result
+    /// arrives through `appWindowPreviewCaptures`, and the previous image stays
+    /// in the cache until then.
+    ///
+    /// Minimized windows are skipped, they have no live content to capture.
+    func requestAppWindowPreviews(for windows: [AppWindow]) {
+        guard PermissionsService.shared.screenCapture == .granted else { return }
+
+        let now = Date()
+        let windowsToCapture = windows.filter { window in
+            guard !window.isMinimized,
+                  !pendingAppWindowPreviewIDs.contains(window.windowIdentifier) else {
+                return false
+            }
+            guard appWindowPreviews[window.windowIdentifier] != nil,
+                  let metadata = appWindowPreviewMetadata[window.windowIdentifier] else {
+                return true
+            }
+            return metadata.capturedTitle != window.windowTitle
+                || now.timeIntervalSince(metadata.capturedAt) > appWindowPreviewTTL
         }
+        guard !windowsToCapture.isEmpty else { return }
+        pendingAppWindowPreviewIDs.formUnion(windowsToCapture.map(\.windowIdentifier))
 
         Task { [weak self] in
             guard let self else { return }
 
             let shareableContentCache = ShareableContentCache()
-            for window in windows {
-                guard self.appWindowPreviews[window.windowIdentifier] == nil,
-                      let preview = await self.captureAppWindowPreview(
-                          for: window,
-                          shareableContentCache: shareableContentCache
-                      ) else {
-                    continue
-                }
-
-                guard self.appWindowPreviews[window.windowIdentifier] == nil else {
-                    continue
-                }
-
-                var updatedPreviews = self.appWindowPreviews
-                updatedPreviews[window.windowIdentifier] = preview
-                self.appWindowPreviews = updatedPreviews
-                self.appWindowPreviewMetadata[window.windowIdentifier] = PreviewMetadata(
-                    capturedAt: Date(),
-                    capturedTitle: window.windowTitle
+            for window in windowsToCapture {
+                let preview = await self.captureAppWindowPreview(
+                    for: window,
+                    shareableContentCache: shareableContentCache
                 )
+                self.pendingAppWindowPreviewIDs.remove(window.windowIdentifier)
+                if let preview {
+                    self.storeAppWindowPreview(preview, for: window)
+                }
             }
         }
+    }
+
+    private func storeAppWindowPreview(_ preview: NSImage, for window: AppWindow) {
+        appWindowPreviews[window.windowIdentifier] = preview
+        appWindowPreviewMetadata[window.windowIdentifier] = PreviewMetadata(
+            capturedAt: Date(),
+            capturedTitle: window.windowTitle
+        )
+        appWindowPreviewCaptures.send(
+            AppWindowPreviewCapture(windowIdentifier: window.windowIdentifier, image: preview)
+        )
     }
 
     private func captureAppWindowPreview(
@@ -960,15 +927,14 @@ final class WorkspaceService: ObservableObject {
             return nil
         }
 
+        let thumbnailSize = CGSize(width: 480, height: 300)
         if let cgWindowID = window.cgWindowID,
-           let cgImage = CGWindowListCreateImagePrivate(
-               .null,
-               [.optionIncludingWindow],
-               cgWindowID,
-               [.boundsIgnoreFraming, .bestResolution]
-           ),
-           isCaptureShapeReasonable(cgImage, expectedFrame: window.frame) {
-            return makeThumbnail(from: cgImage, maxSize: CGSize(width: 480, height: 300))
+           let thumbnail = await Self.captureThumbnail(
+               of: cgWindowID,
+               expectedFrame: window.frame,
+               maxSize: thumbnailSize
+           ) {
+            return thumbnail
         }
 
         do {
@@ -992,14 +958,12 @@ final class WorkspaceService: ObservableObject {
                 return nil
             }
 
-            if let cgImage = CGWindowListCreateImagePrivate(
-                .null,
-                [.optionIncludingWindow],
-                shareableWindow.windowID,
-                [.boundsIgnoreFraming, .bestResolution]
-            ),
-               isCaptureShapeReasonable(cgImage, expectedFrame: window.frame) {
-                return makeThumbnail(from: cgImage, maxSize: CGSize(width: 480, height: 300))
+            if let thumbnail = await Self.captureThumbnail(
+                of: shareableWindow.windowID,
+                expectedFrame: window.frame,
+                maxSize: thumbnailSize
+            ) {
+                return thumbnail
             }
 
             let configuration = SCStreamConfiguration()
@@ -1017,7 +981,7 @@ final class WorkspaceService: ObservableObject {
 
             let filter = SCContentFilter(desktopIndependentWindow: shareableWindow)
             let cgImage = try await captureImage(contentFilter: filter, configuration: configuration)
-            return makeThumbnail(from: cgImage, maxSize: CGSize(width: 480, height: 300))
+            return Self.makeThumbnail(from: cgImage, maxSize: thumbnailSize)
         } catch {
             NSLog("[Docky] App window preview capture failed for \(window.windowIdentifier): \(error.localizedDescription)")
             return nil
@@ -1071,14 +1035,12 @@ final class WorkspaceService: ObservableObject {
                 return nil
             }
 
-            if let cgImage = CGWindowListCreateImagePrivate(
-                .null,
-                [.optionIncludingWindow],
-                shareableWindow.windowID,
-                [.boundsIgnoreFraming, .bestResolution]
-            ),
-               isCaptureShapeReasonable(cgImage, expectedFrame: window.frame) {
-                return makeThumbnail(from: cgImage, maxSize: CGSize(width: 320, height: 200))
+            if let thumbnail = await Self.captureThumbnail(
+                of: shareableWindow.windowID,
+                expectedFrame: window.frame,
+                maxSize: CGSize(width: 320, height: 200)
+            ) {
+                return thumbnail
             }
 
             let configuration = SCStreamConfiguration()
@@ -1096,7 +1058,7 @@ final class WorkspaceService: ObservableObject {
 
             let filter = SCContentFilter(desktopIndependentWindow: shareableWindow)
             let cgImage = try await captureImage(contentFilter: filter, configuration: configuration)
-            return makeThumbnail(from: cgImage, maxSize: CGSize(width: 320, height: 200))
+            return Self.makeThumbnail(from: cgImage, maxSize: CGSize(width: 320, height: 200))
         } catch {
             NSLog("[Docky] Minimized window preview capture failed for \(window.windowIdentifier): \(error.localizedDescription)")
             return nil
@@ -1184,7 +1146,7 @@ final class WorkspaceService: ObservableObject {
     /// CGImage's aspect ratio is more than 3× off from the AX frame
     /// we discard it and let the call site fall through to the SC
     /// path.
-    private func isCaptureShapeReasonable(_ cgImage: CGImage, expectedFrame: CGRect?) -> Bool {
+    nonisolated private static func isCaptureShapeReasonable(_ cgImage: CGImage, expectedFrame: CGRect?) -> Bool {
         guard let expectedFrame, expectedFrame.width > 0, expectedFrame.height > 0,
               cgImage.width > 0, cgImage.height > 0 else {
             return true
@@ -1285,7 +1247,29 @@ final class WorkspaceService: ObservableObject {
         }
     }
 
-    private func makeThumbnail(from cgImage: CGImage, maxSize: CGSize) -> NSImage? {
+    /// Captures a window and scales it down off the main thread. A capture is
+    /// a full-resolution bitmap, so doing this on main drops dock frames.
+    nonisolated private static func captureThumbnail(
+        of windowID: CGWindowID,
+        expectedFrame: CGRect?,
+        maxSize: CGSize
+    ) async -> NSImage? {
+        await Task.detached(priority: .userInitiated) { () -> NSImage? in
+            guard let cgImage = CGWindowListCreateImagePrivate(
+                .null,
+                [.optionIncludingWindow],
+                windowID,
+                [.boundsIgnoreFraming, .bestResolution]
+            ), isCaptureShapeReasonable(cgImage, expectedFrame: expectedFrame) else {
+                return nil
+            }
+            return makeThumbnail(from: cgImage, maxSize: maxSize)
+        }.value
+    }
+
+    /// Scales `cgImage` to fit `maxSize` points, with two pixels per point so
+    /// it stays sharp on Retina displays.
+    nonisolated private static func makeThumbnail(from cgImage: CGImage, maxSize: CGSize) -> NSImage? {
         guard cgImage.width > 0, cgImage.height > 0 else {
             return nil
         }
@@ -1296,19 +1280,26 @@ final class WorkspaceService: ObservableObject {
             width: max(1, floor(sourceSize.width * scale)),
             height: max(1, floor(sourceSize.height * scale))
         )
+        let pixelWidth = min(cgImage.width, Int(thumbnailSize.width) * 2)
+        let pixelHeight = min(cgImage.height, Int(thumbnailSize.height) * 2)
 
-        let sourceImage = NSImage(cgImage: cgImage, size: sourceSize)
-        let thumbnail = NSImage(size: thumbnailSize)
-        thumbnail.lockFocus()
-        defer { thumbnail.unlockFocus() }
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                  data: nil,
+                  width: pixelWidth,
+                  height: pixelHeight,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return nil
+        }
+        context.interpolationQuality = .high
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
+        guard let scaled = context.makeImage() else { return nil }
 
-        NSGraphicsContext.current?.imageInterpolation = .high
-        sourceImage.draw(
-            in: NSRect(origin: .zero, size: thumbnailSize),
-            from: NSRect(origin: .zero, size: sourceSize),
-            operation: .copy,
-            fraction: 1
-        )
+        let thumbnail = NSImage(cgImage: scaled, size: thumbnailSize)
         thumbnail.isTemplate = false
         return thumbnail
     }

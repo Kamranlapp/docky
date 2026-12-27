@@ -114,6 +114,7 @@ final class WindowSwitcherService: ObservableObject {
         windows = latestWindows
         freezeWindowPreviews(for: latestWindows)
         isPresented = true
+        WorkspaceService.shared.requestAppWindowPreviews(for: latestWindows)
 
         if latestWindows.isEmpty {
             // Show the chrome with a "No windows available" message
@@ -296,10 +297,9 @@ final class WindowSwitcherService: ObservableObject {
     }
 
     private func observeWindowPreviews() {
-        WorkspaceService.shared.$appWindowPreviews
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] previews in
-                self?.mergeWindowPreviews(previews)
+        WorkspaceService.shared.appWindowPreviewCaptures
+            .sink { [weak self] capture in
+                self?.applyWindowPreview(capture)
             }
             .store(in: &cancellables)
     }
@@ -416,27 +416,12 @@ final class WindowSwitcherService: ObservableObject {
         windowPreviews = previews
     }
 
-    private func mergeWindowPreviews(_ previews: [String: NSImage]) {
-        guard isPresented, !windows.isEmpty else {
+    private func applyWindowPreview(_ capture: AppWindowPreviewCapture) {
+        guard isPresented,
+              windows.contains(where: { $0.windowIdentifier == capture.windowIdentifier }) else {
             return
         }
-
-        var updatedPreviews = windowPreviews
-        var didChange = false
-
-        for window in windows {
-            guard updatedPreviews[window.windowIdentifier] == nil,
-                  let preview = previews[window.windowIdentifier] else {
-                continue
-            }
-
-            updatedPreviews[window.windowIdentifier] = preview
-            didChange = true
-        }
-
-        if didChange {
-            windowPreviews = updatedPreviews
-        }
+        windowPreviews[capture.windowIdentifier] = capture.image
     }
 
     func windowPreview(for window: AppWindow) -> NSImage? {

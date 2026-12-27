@@ -23,7 +23,7 @@ final class WindowPreviewService: ObservableObject {
     @Published private(set) var presentedSourceTileID: String?
     @Published private(set) var presentedBundleIdentifier: String?
 
-    private(set) var windowPreviews: [String: NSImage] = [:]
+    @Published private(set) var windowPreviews: [String: NSImage] = [:]
 
     var resolvedLayout: WindowSwitcherLayout {
         let canCapture = PermissionsService.shared.screenCapture == .granted
@@ -31,11 +31,18 @@ final class WindowPreviewService: ObservableObject {
             .resolved(canCaptureThumbnails: canCapture)
     }
 
-    private init() {}
+    private var previewCapturesCancellable: AnyCancellable?
+
+    private init() {
+        previewCapturesCancellable = WorkspaceService.shared.appWindowPreviewCaptures
+            .sink { [weak self] capture in
+                self?.applyPreview(capture)
+            }
+    }
 
     /// Returns true when the popover should present. Captures the current
-    /// window list and freezes preview images so the popover stays stable
-    /// while the user is interacting with it. Re-presenting for the same
+    /// window list and starts from the cached preview images; fresh ones
+    /// replace them in place as they are captured. Re-presenting for the same
     /// tile id is a no-op so cursor jitter doesn't reset selection.
     @discardableResult
     func present(forBundleIdentifier bundleID: String, sourceTileID: String) -> Bool {
@@ -82,6 +89,7 @@ final class WindowPreviewService: ObservableObject {
         selectedWindowIdentifier = aggregated.first?.windowIdentifier
         presentedSourceTileID = sourceTileID
         presentedBundleIdentifier = bundleIDs.count == 1 ? bundleIDs.first : nil
+        WorkspaceService.shared.requestAppWindowPreviews(for: aggregated)
         return true
     }
 
@@ -129,6 +137,11 @@ final class WindowPreviewService: ObservableObject {
             let nextIndex = min(index, windows.count - 1)
             selectedWindowIdentifier = windows[nextIndex].windowIdentifier
         }
+    }
+
+    private func applyPreview(_ capture: AppWindowPreviewCapture) {
+        guard windows.contains(where: { $0.windowIdentifier == capture.windowIdentifier }) else { return }
+        windowPreviews[capture.windowIdentifier] = capture.image
     }
 
     private func freezePreviews(for windows: [AppWindow]) -> [String: NSImage] {

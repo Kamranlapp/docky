@@ -159,6 +159,20 @@ final class IconCacheService {
         return image
     }
 
+    /// Like `image(forImageFileURL:)`, but loads the file again once it has
+    /// been modified. For images that can be replaced at the same path, such
+    /// as a theme background after the theme is imported again.
+    func currentImage(forImageFileURL url: URL) -> NSImage? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let modified = (attributes?[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
+        let size = (attributes?[.size] as? Int) ?? 0
+        let key = "image:\(url.path):\(modified):\(size)" as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        guard let image = NSImage(contentsOf: url) else { return nil }
+        cache.setObject(image, forKey: key)
+        return image
+    }
+
     /// Thumbnail extent in pixels for the folder popover grid, whose tiles
     /// are 112pt (224px on Retina).
     static let gridThumbnailPixelExtent = 256

@@ -18,7 +18,6 @@ struct AppTileView: View {
     var iconOverridePaddingFraction: CGFloat? = nil
     @Bindable private var preferences = DockyPreferences.shared
     @ObservedObject private var workspace = WorkspaceService.shared
-    @ObservedObject private var windowRegistry = WindowRegistry.shared
 
     private var isRunning: Bool {
         workspace.isRunning(bundleIdentifier: tile.bundleIdentifier)
@@ -33,7 +32,7 @@ struct AppTileView: View {
     /// running app would read as windowless.
     private var isIdle: Bool {
         guard isRunning, PermissionsService.shared.accessibility == .granted else { return false }
-        return windowRegistry.windows(forBundleIdentifier: tile.bundleIdentifier).isEmpty
+        return !workspace.hasOpenWindows(bundleIdentifier: tile.bundleIdentifier)
     }
 
     private var isDimmed: Bool {

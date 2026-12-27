@@ -59,14 +59,14 @@ func CGSSetWindowBackgroundBlurRadius(
 // `takeRetainedValue()` in the wrapper below. All five callers in
 // `WorkspaceService.swift` keep working with a managed `CGImage?`.
 @_silgen_name("CGWindowListCreateImage")
-private func _CGWindowListCreateImagePrivate(
+nonisolated private func _CGWindowListCreateImagePrivate(
     _ screenBounds: CGRect,
     _ listOption: CGWindowListOption,
     _ windowID: CGWindowID,
     _ imageOption: CGWindowImageOption
 ) -> Unmanaged<CGImage>?
 
-func CGWindowListCreateImagePrivate(
+nonisolated func CGWindowListCreateImagePrivate(
     _ screenBounds: CGRect,
     _ listOption: CGWindowListOption,
     _ windowID: CGWindowID,
