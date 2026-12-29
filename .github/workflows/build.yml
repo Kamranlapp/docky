@@ -1,0 +1,35 @@
+name: Build
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Docky
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      # The project was created with Xcode 26.4, and the sources use macOS 26
+      # SDK APIs such as glassEffect, so Xcode 16 cannot compile them.
+      DEVELOPER_DIR: /Applications/Xcode_26.4.app/Contents/Developer
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build the Docky scheme
+        run: |
+          xcodebuild -project Docky.xcodeproj -scheme Docky \
+            -configuration Debug -destination 'platform=macOS' \
+            CODE_SIGNING_ALLOWED=NO build
